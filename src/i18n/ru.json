@@ -98,5 +98,13 @@
   "Saved profile \"%1\".": "Профиль «%1» сохранён.",
   "Profile \"%1\" not found.": "Профиль «%1» не найден.",
   "Could not update profiles file.": "Не удалось обновить файл профилей.",
-  "Deleted profile \"%1\".": "Профиль «%1» удалён."
+  "Deleted profile \"%1\".": "Профиль «%1» удалён.",
+  "Brightness": "Яркость",
+  "Night Light": "Ночной свет",
+  "Auto": "Авто",
+  "Auto-apply when these displays connect": "Применять автоматически при подключении этих мониторов",
+  "Displays changed while you have unsaved edits.": "Состав мониторов изменился, но у вас есть несохранённые правки.",
+  "Display list updated after monitor change.": "Список мониторов обновлён после изменения подключения.",
+  "Auto-applied profile \"%1\".": "Автоматически применён профиль «%1».",
+  "Failed to auto-apply profile \"%1\": %2": "Не удалось авто-применить профиль «%1»: %2"
 }

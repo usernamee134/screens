@@ -52,6 +52,8 @@ ApplicationWindow {
         onActivated: {
             if (win.helpVisible)
                 win.helpVisible = false
+            else if (backend.identifying)
+                backend.stopIdentify()
             else if (backend.pendingRevert)
                 backend.revertApplied()
         }
@@ -262,6 +264,38 @@ ApplicationWindow {
                 }
             }
 
+            // Hotplug banner when monitors changed while user has unsaved edits.
+            Rectangle {
+                Layout.fillWidth: true
+                visible: backend.hotplugPending
+                height: visible ? 36 : 0
+                color: "#221e14"
+
+                RowLayout {
+                    anchors.fill: parent
+                    anchors.leftMargin: 16
+                    anchors.rightMargin: 12
+                    spacing: 10
+
+                    Label {
+                        Layout.fillWidth: true
+                        text: qsTr("Displays changed while you have unsaved edits.")
+                        font.pixelSize: 12
+                        color: theme.accent
+                        elide: Text.ElideRight
+                    }
+
+                    Button {
+                        text: qsTr("Refresh")
+                        implicitHeight: 26
+                        leftPadding: 10
+                        rightPadding: 10
+                        Material.roundedScale: Math.min(4, theme.radius)
+                        onClicked: backend.refresh()
+                    }
+                }
+            }
+
             // Feedback banner (error or status).
             Rectangle {
                 Layout.fillWidth: true
@@ -359,6 +393,8 @@ ApplicationWindow {
     LuaPreviewDialog {
         id: luaDialog
     }
+
+    IdentifyOverlay {}
 
     Dialog {
         id: quitDialog

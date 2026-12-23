@@ -7,10 +7,13 @@ Visual display layout and monitor manager for Hyprland on Omarchy. Arrange displ
 ## Features
 
 - **Proportional 2D Canvas**: Drag monitors with magnetic edge and center snapping (hold `Shift` for freehand placement) and visual alignment guides.
+- **Live Hotplug**: Listens directly to Hyprland's `.socket2.sock` event stream to refresh connected displays automatically without clobbering unsaved edits.
+- **Visual Identify Overlays**: Press `I` to pop up a centered, frameless overlay on each physical screen showing its connector name, model, mode, and scale.
+- **Brightness & Night Light**: Adjust per-monitor backlight/DDC-CI brightness (via `omarchy-brightness-display`) and `hyprsunset` color temperature right from the inspector.
 - **Hyprland-Clean Scaling**: Presets are computed per resolution using `gcd(width * 120, height * 120)` so logical sizes stay crisp with zero sub-pixel blur.
 - **Safe Live Apply**: Applies via `hyprctl eval` with a 15-second countdown; if the display goes blank, doing nothing automatically restores the previous working layout.
 - **Surgical Lua Save**: Updates `hl.monitor(...)` rules and `omarchy_gdk_scale` atomically in `~/.config/hypr/monitors.lua` while preserving comments and custom lines.
-- **Named Profiles**: Save, load, and delete display presets in `~/.local/share/screens/profiles.json`.
+- **Hardware-Fingerprint Auto-Profiles**: Save named presets in `~/.local/share/screens/profiles.json` and optionally mark them `Auto` so matching monitor sets apply automatically on hotplug.
 - **Omarchy Native**: Follows Omarchy's active accent color, Hyprland window rounding, and desktop language (`en`, `ru`, `da`) live.
 
 ## Keyboard Shortcuts

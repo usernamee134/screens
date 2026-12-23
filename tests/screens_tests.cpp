@@ -1,5 +1,7 @@
 #include <QDir>
 #include <QFile>
+#include <QLocalServer>
+#include <QLocalSocket>
 #include <QTemporaryDir>
 #include <QtTest>
 
@@ -240,6 +242,107 @@ private slots:
         QCOMPARE(backend.profiles().size(), 0);
     }
 
+    void hotplugSocketRefreshesAndAutoAppliesProfile() {
+        QTemporaryDir dir;
+        const QString sockPath = dir.filePath("socket2.sock");
+        const QString logFile = dir.filePath("hyprctl.log");
+        const QString fakeHyprctl = dir.filePath("hyprctl");
+
+        QLocalServer server;
+        QVERIFY(server.listen(sockPath));
+
+        const QByteArray script =
+            "#!/bin/sh\n"
+            "printf '%s\\n' \"$*\" >> '" + logFile.toUtf8() + "'\n"
+            "if [ \"$1\" = \"monitors\" ]; then\n"
+            "  cat <<'EOF'\n"
+            "[{\"id\":0,\"name\":\"DP-1\",\"description\":\"Studio 27U\",\"make\":\"Acme\",\"model\":\"Studio 27U\",\"serial\":\"S42\",\"width\":3840,\"height\":2160,\"refreshRate\":60.0,\"x\":0,\"y\":0,\"scale\":1.0,\"transform\":0,\"focused\":true,\"disabled\":false,\"availableModes\":[\"3840x2160@60.00Hz\"]}]\n"
+            "EOF\n"
+            "  exit 0\n"
+            "fi\n"
+            "if [ \"$1\" = \"hyprsunset\" ]; then\n"
+            "  echo 6500\n"
+            "  exit 0\n"
+            "fi\n"
+            "echo ok\n";
+        write(fakeHyprctl, script);
+        QVERIFY(QFile::setPermissions(fakeHyprctl, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner));
+
+        Backend backend(fakeHyprctl, dir.filePath("monitors.lua"), dir.filePath("profiles.json"), sockPath, "/nonexistent");
+        QTRY_VERIFY(backend.hotplugConnected());
+        QTRY_VERIFY(server.hasPendingConnections());
+        QLocalSocket *peer = server.nextPendingConnection();
+        QVERIFY(peer != nullptr);
+
+        QVERIFY(backend.refresh());
+        backend.setMonitorScale(0, 2.0);
+        QVERIFY(backend.saveProfile("Desk Auto", true));
+        // Reset draft back to scale=1.0 so draft is clean before hotplug event.
+        QVERIFY(backend.refresh());
+        QCOMPARE(backend.monitors().at(0).toMap().value("scale").toDouble(), 1.0);
+
+        // Emit hotplug event: backend should refresh and auto-apply "Desk Auto" (scale=2.0).
+        peer->write("monitoraddedv2>>0,DP-1,Studio 27U\n");
+        peer->flush();
+        QTRY_COMPARE(backend.monitors().at(0).toMap().value("scale").toDouble(), 2.0);
+
+        // Now make dirty edits and emit another hotplug event: must not clobber draft!
+        backend.setMonitorScale(0, 1.5);
+        QVERIFY(backend.dirty());
+        peer->write("monitorremovedv2>>1,HDMI-A-1,Secondary\n");
+        peer->flush();
+        QTRY_VERIFY(backend.hotplugPending());
+        QCOMPARE(backend.monitors().at(0).toMap().value("scale").toDouble(), 1.5);
+    }
+
+    void brightnessAndNightLightReadAndWrite() {
+        QTemporaryDir dir;
+        const QString bLog = dir.filePath("brightness.log");
+        const QString hLog = dir.filePath("hyprctl.log");
+        const QString fakeBright = dir.filePath("omarchy-brightness-display");
+        const QString fakeHyprctl = dir.filePath("hyprctl");
+
+        write(fakeBright,
+              "#!/bin/sh\n"
+              "printf '%s\\n' \"$*\" >> '" + bLog.toUtf8() + "'\n"
+              "if [ $# -le 3 ]; then echo 68; fi\n");
+        QVERIFY(QFile::setPermissions(fakeBright, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner));
+
+        write(fakeHyprctl,
+              "#!/bin/sh\n"
+              "printf '%s\\n' \"$*\" >> '" + hLog.toUtf8() + "'\n"
+              "if [ \"$1\" = \"monitors\" ]; then\n"
+              "  echo '[{\"id\":0,\"name\":\"DP-1\",\"width\":3840,\"height\":2160,\"refreshRate\":60.0,\"x\":0,\"y\":0,\"scale\":1.5,\"transform\":0,\"focused\":true,\"disabled\":false,\"availableModes\":[\"3840x2160@60.00Hz\"]}]'\n"
+              "  exit 0\n"
+              "fi\n"
+              "if [ \"$1\" = \"hyprsunset\" ] && [ $# -eq 2 ]; then\n"
+              "  echo 4500\n"
+              "  exit 0\n"
+              "fi\n"
+              "echo ok\n");
+        QVERIFY(QFile::setPermissions(fakeHyprctl, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner));
+
+        Backend backend(fakeHyprctl, dir.filePath("monitors.lua"), dir.filePath("profiles.json"), {}, fakeBright);
+        QVERIFY(backend.refresh());
+        QTRY_COMPARE(backend.selectedBrightness(), 68);
+        QTRY_VERIFY(backend.nightLightAvailable());
+        QCOMPARE(backend.nightLightTemp(), 4500);
+        QVERIFY(backend.nightLightEnabled());
+
+        backend.setSelectedBrightness(42);
+        backend.setNightLightTemp(6500);
+        QCOMPARE(backend.selectedBrightness(), 42);
+        QVERIFY(!backend.nightLightEnabled());
+
+        QTRY_VERIFY(readAll(bLog).contains("--monitor DP-1 42%"));
+        QTRY_VERIFY(readAll(hLog).contains("hyprsunset temperature 6500"));
+
+        backend.identifyMonitors();
+        QVERIFY(backend.identifying());
+        backend.stopIdentify();
+        QVERIFY(!backend.identifying());
+    }
+
     void themeFallsBackAndReadsAccentAndRounding() {
         QTemporaryDir dir;
         Theme fallback(dir.path());
@@ -282,6 +385,11 @@ private:
         QFile file(path);
         QVERIFY(file.open(QIODevice::WriteOnly));
         QCOMPARE(file.write(contents), contents.size());
+    }
+
+    static QString readAll(const QString &path) {
+        QFile file(path);
+        return file.open(QIODevice::ReadOnly) ? QString::fromUtf8(file.readAll()) : QString();
     }
 };
 

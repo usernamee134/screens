@@ -108,8 +108,8 @@ Rectangle {
             radius: Math.min(8, theme.radius)
             color: isDisabled ? "#17171c" : (isSelected ? "#23232c" : "#1b1b22")
             opacity: isDisabled ? 0.55 : 1.0
-            border.width: isSelected ? 2 : 1
-            border.color: isSelected ? theme.accent : (hoverHandler.hovered ? "#4b4b59" : "#2f2f39")
+            border.width: (isSelected || (backend.identifying && !isDisabled)) ? 2 : 1
+            border.color: (isSelected || (backend.identifying && !isDisabled)) ? theme.accent : (hoverHandler.hovered ? "#4b4b59" : "#2f2f39")
 
             // Orientation indicator bar along the display's physical bottom edge.
             Rectangle {

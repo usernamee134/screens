@@ -98,5 +98,13 @@
   "Saved profile \"%1\".": "Profilen \"%1\" blev gemt.",
   "Profile \"%1\" not found.": "Profilen \"%1\" blev ikke fundet.",
   "Could not update profiles file.": "Kunne ikke opdatere profilfilen.",
-  "Deleted profile \"%1\".": "Profilen \"%1\" blev slettet."
+  "Deleted profile \"%1\".": "Profilen \"%1\" blev slettet.",
+  "Brightness": "Lysstyrke",
+  "Night Light": "Natlys",
+  "Auto": "Auto",
+  "Auto-apply when these displays connect": "Anvend automatisk når disse skærme tilsluttes",
+  "Displays changed while you have unsaved edits.": "Skærmene ændrede sig mens du har ikke-gemte ændringer.",
+  "Display list updated after monitor change.": "Skærmlisten blev opdateret efter tilslutning eller frakobling.",
+  "Auto-applied profile \"%1\".": "Anvendte profilen \"%1\" automatisk.",
+  "Failed to auto-apply profile \"%1\": %2": "Kunne ikke auto-anvende profilen \"%1\": %2"
 }

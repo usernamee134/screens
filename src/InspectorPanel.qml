@@ -475,6 +475,77 @@ Rectangle {
                     }
                 }
 
+                // Per-monitor brightness (backlight / DDC/CI).
+                ColumnLayout {
+                    Layout.fillWidth: true
+                    spacing: 4
+                    visible: root.hasMonitor && !root.mon.disabled && (backend.selectedBrightness >= 0 || backend.brightnessBusy)
+
+                    RowLayout {
+                        Layout.fillWidth: true
+                        Label {
+                            text: qsTr("Brightness")
+                            font.pixelSize: 11
+                            font.bold: true
+                            color: "#9a9aa8"
+                        }
+                        Item { Layout.fillWidth: true }
+                        Label {
+                            text: backend.selectedBrightness >= 0 ? (backend.selectedBrightness + "%") : "…"
+                            font.pixelSize: 11
+                            font.family: "monospace"
+                            color: "#d4d4e0"
+                        }
+                    }
+
+                    Slider {
+                        Layout.fillWidth: true
+                        from: 1
+                        to: 100
+                        stepSize: 1
+                        enabled: backend.selectedBrightness >= 0
+                        value: backend.selectedBrightness >= 0 ? backend.selectedBrightness : 50
+                        onMoved: backend.setSelectedBrightness(Math.round(value))
+                    }
+                }
+
+                // Night Light (hyprsunset temperature).
+                ColumnLayout {
+                    Layout.fillWidth: true
+                    spacing: 4
+                    visible: backend.nightLightAvailable
+
+                    RowLayout {
+                        Layout.fillWidth: true
+                        Label {
+                            text: qsTr("Night Light")
+                            font.pixelSize: 11
+                            font.bold: true
+                            color: "#9a9aa8"
+                        }
+                        Item { Layout.fillWidth: true }
+                        Label {
+                            text: backend.nightLightTemp + " K"
+                            font.pixelSize: 11
+                            font.family: "monospace"
+                            color: backend.nightLightEnabled ? theme.accent : "#8a8a98"
+                        }
+                        Switch {
+                            checked: backend.nightLightEnabled
+                            onToggled: backend.toggleNightLight()
+                        }
+                    }
+
+                    Slider {
+                        Layout.fillWidth: true
+                        from: 2500
+                        to: 6500
+                        stepSize: 100
+                        value: backend.nightLightTemp
+                        onMoved: backend.setNightLightTemp(Math.round(value))
+                    }
+                }
+
                 Rectangle { Layout.fillWidth: true; height: 1; color: "#262630" }
 
                 // Saved Profiles section.
@@ -545,6 +616,32 @@ Rectangle {
                                     font.pixelSize: 12
                                     color: "#e2e2ea"
                                     elide: Text.ElideRight
+                                }
+
+                                Button {
+                                    property bool autoOn: Boolean(modelData.autoApply)
+                                    text: qsTr("Auto")
+                                    implicitHeight: 24
+                                    leftPadding: 8
+                                    rightPadding: 8
+                                    Material.roundedScale: Math.min(4, theme.radius)
+                                    background: Rectangle {
+                                        radius: Math.min(4, theme.radius)
+                                        color: parent.autoOn ? theme.accent : "#252530"
+                                        border.width: 1
+                                        border.color: parent.autoOn ? theme.accent : "#353544"
+                                    }
+                                    contentItem: Label {
+                                        text: parent.text
+                                        font.pixelSize: 10
+                                        font.bold: parent.autoOn
+                                        color: parent.autoOn ? theme.accentForeground : "#9c9caa"
+                                        horizontalAlignment: Text.AlignHCenter
+                                        verticalAlignment: Text.AlignVCenter
+                                    }
+                                    ToolTip.visible: hovered
+                                    ToolTip.text: qsTr("Auto-apply when these displays connect")
+                                    onClicked: backend.setProfileAutoApply(modelData.name, !autoOn)
                                 }
 
                                 ToolButton {

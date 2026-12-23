@@ -21,7 +21,7 @@ int runCli(int argc, char *argv[]) {
     qunsetenv("QT_QPA_PLATFORMTHEME");
     QCoreApplication app(argc, argv);
     app.setApplicationName("screens");
-    app.setApplicationVersion("0.1.0");
+    app.setApplicationVersion("0.2.0");
 
     const QStringList args = app.arguments();
     const QString cmd = args.value(1);
@@ -85,7 +85,7 @@ int main(int argc, char *argv[]) {
 
     QGuiApplication app(argc, argv);
     app.setApplicationName("screens");
-    app.setApplicationVersion("0.1.0");
+    app.setApplicationVersion("0.2.0");
 
     // Matches the window to screens.desktop, so Hyprland (Wayland app_id)
     // and the Omarchy launcher pick up the installed icon.

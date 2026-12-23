@@ -1,8 +1,11 @@
 #pragma once
 
+#include <QHash>
 #include <QJsonArray>
+#include <QLocalSocket>
 #include <QObject>
 #include <QPair>
+#include <QProcess>
 #include <QString>
 #include <QStringList>
 #include <QTimer>
@@ -45,6 +48,7 @@ struct MonitorState {
     int logicalWidth() const;
     int logicalHeight() const;
     QString modeString() const;
+    QString hardwareId() const;
     bool isInternal() const;
 };
 
@@ -60,7 +64,15 @@ class Backend : public QObject {
     Q_PROPERTY(bool pendingRevert READ pendingRevert NOTIFY revertChanged)
     Q_PROPERTY(int revertSecondsLeft READ revertSecondsLeft NOTIFY revertChanged)
     Q_PROPERTY(bool hyprlandConnected READ hyprlandConnected NOTIFY stateChanged)
+    Q_PROPERTY(bool hotplugConnected READ hotplugConnected NOTIFY hotplugChanged)
+    Q_PROPERTY(bool hotplugPending READ hotplugPending NOTIFY hotplugChanged)
     Q_PROPERTY(bool demoMode READ demoMode NOTIFY stateChanged)
+    Q_PROPERTY(bool identifying READ identifying NOTIFY identifyChanged)
+    Q_PROPERTY(int selectedBrightness READ selectedBrightness NOTIFY brightnessChanged)
+    Q_PROPERTY(bool brightnessBusy READ brightnessBusy NOTIFY brightnessChanged)
+    Q_PROPERTY(int nightLightTemp READ nightLightTemp NOTIFY nightLightChanged)
+    Q_PROPERTY(bool nightLightEnabled READ nightLightEnabled NOTIFY nightLightChanged)
+    Q_PROPERTY(bool nightLightAvailable READ nightLightAvailable NOTIFY nightLightChanged)
     Q_PROPERTY(QString errorMessage READ errorMessage NOTIFY feedbackChanged)
     Q_PROPERTY(QString statusMessage READ statusMessage NOTIFY feedbackChanged)
     Q_PROPERTY(QString monitorsLuaPath READ monitorsLuaPath NOTIFY stateChanged)
@@ -72,7 +84,10 @@ public:
     explicit Backend(const QString &hyprctlPath = {},
                      const QString &monitorsLuaPath = {},
                      const QString &profilesPath = {},
+                     const QString &socket2Path = {},
+                     const QString &brightnessCmd = {},
                      QObject *parent = nullptr);
+    ~Backend() override;
 
     QVariantList monitors() const;
     int selectedIndex() const { return m_selectedIndex; }
@@ -84,7 +99,15 @@ public:
     bool pendingRevert() const { return m_pendingRevert; }
     int revertSecondsLeft() const { return m_revertSecondsLeft; }
     bool hyprlandConnected() const { return m_hyprlandConnected; }
+    bool hotplugConnected() const { return m_hotplugConnected; }
+    bool hotplugPending() const { return m_hotplugPending; }
     bool demoMode() const { return m_demoMode; }
+    bool identifying() const { return m_identifying; }
+    int selectedBrightness() const;
+    bool brightnessBusy() const { return m_brightnessBusy; }
+    int nightLightTemp() const { return m_nightLightTemp; }
+    bool nightLightEnabled() const { return m_nightLightTemp < 6000; }
+    bool nightLightAvailable() const { return m_nightLightAvailable; }
     QString errorMessage() const { return m_errorMessage; }
     QString statusMessage() const { return m_statusMessage; }
     QString monitorsLuaPath() const { return m_monitorsLuaPath; }
@@ -127,14 +150,23 @@ public:
     Q_INVOKABLE bool revertApplied();
     Q_INVOKABLE bool saveToConfig();
     Q_INVOKABLE void identifyMonitors();
+    Q_INVOKABLE void stopIdentify();
     Q_INVOKABLE void clearFeedback();
 
-    Q_INVOKABLE bool saveProfile(const QString &name);
+    Q_INVOKABLE void refreshSelectedBrightness();
+    Q_INVOKABLE void setSelectedBrightness(int percent);
+    Q_INVOKABLE void refreshNightLight();
+    Q_INVOKABLE void setNightLightTemp(int kelvin);
+    Q_INVOKABLE void toggleNightLight();
+
+    Q_INVOKABLE bool saveProfile(const QString &name, bool autoApply = false);
     Q_INVOKABLE bool loadProfile(const QString &name);
+    Q_INVOKABLE bool setProfileAutoApply(const QString &name, bool autoApply);
     Q_INVOKABLE bool deleteProfile(const QString &name);
 
     // Pure helpers exposed for CLI and unit tests.
     static bool isSafeMonitorName(const QString &name);
+    static QStringList hardwareFingerprint(const QVector<MonitorState> &monitors);
     static double cleanScale(double requested, int width, int height);
     static QVector<double> cleanScalePresets(int width, int height);
     static QString formatScale(double scale);
@@ -151,8 +183,20 @@ signals:
     void revertChanged();
     void feedbackChanged();
     void profilesChanged();
+    void hotplugChanged();
+    void identifyChanged();
+    void brightnessChanged();
+    void nightLightChanged();
 
 private:
+    void connectHotplugSocket();
+    void handleHotplugData();
+    void processHotplugRefresh();
+    bool tryAutoApplyMatchingProfile();
+
+    void flushPendingBrightnessWrite();
+    void flushPendingNightLightWrite();
+
     bool runHyprctl(const QStringList &args, QByteArray *stdoutOut, QString *errorOut) const;
     bool applyMonitorStates(const QVector<MonitorState> &states, QString *errorOut) const;
     void pushUndoSnapshot(const QVector<MonitorState> &snapshot);
@@ -166,6 +210,8 @@ private:
     QString m_hyprctlPath;
     QString m_monitorsLuaPath;
     QString m_profilesPath;
+    QString m_socket2Path;
+    QString m_brightnessCmd;
 
     QVector<MonitorState> m_applied;
     QVector<MonitorState> m_draft;
@@ -176,10 +222,36 @@ private:
     int m_selectedIndex = -1;
     QVariantList m_snapGuides;
     bool m_hyprlandConnected = false;
+    bool m_hotplugConnected = false;
+    bool m_hotplugPending = false;
     bool m_demoMode = false;
     bool m_pendingRevert = false;
     int m_revertSecondsLeft = 0;
     QTimer m_revertTimer;
+
+    bool m_identifying = false;
+    QTimer m_identifyTimer;
+
+    QLocalSocket m_hotplugSocket;
+    QByteArray m_hotplugBuffer;
+    QTimer m_hotplugDebounce;
+    QTimer m_hotplugReconnect;
+
+    QHash<QString, int> m_brightnessByMonitor;
+    bool m_brightnessBusy = false;
+    QProcess m_brightnessReadProc;
+    QString m_brightnessReadTarget;
+    QProcess m_brightnessWriteProc;
+    QTimer m_brightnessWriteDebounce;
+    QString m_pendingBrightnessMonitor;
+    int m_pendingBrightnessValue = -1;
+
+    int m_nightLightTemp = 6500;
+    bool m_nightLightAvailable = false;
+    QProcess m_nightLightReadProc;
+    QProcess m_nightLightWriteProc;
+    QTimer m_nightLightDebounce;
+    int m_pendingNightLightTemp = -1;
 
     QString m_errorMessage;
     QString m_statusMessage;

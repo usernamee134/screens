@@ -5,19 +5,21 @@
 #include <QFileInfo>
 #include <QJsonDocument>
 #include <QJsonObject>
-#include <QProcess>
 #include <QRegularExpression>
 #include <QSaveFile>
+#include <QSet>
 #include <QStandardPaths>
 #include <algorithm>
 #include <cmath>
-#include <numeric>
 
 namespace {
 
 constexpr int kSnapThreshold = 28;
 constexpr int kRevertDurationSeconds = 15;
 constexpr int kMaxUndoDepth = 64;
+constexpr int kIdentifyDurationMs = 2600;
+constexpr int kNightLightWarmTemp = 4000;
+constexpr int kNightLightDayTemp = 6500;
 
 long long gcdLong(long long a, long long b) {
     a = std::llabs(a);
@@ -83,8 +85,16 @@ bool isCatchAllMonitorLine(const QString &line) {
     const int commentPos = code.indexOf("--");
     if (commentPos >= 0)
         code = code.left(commentPos);
-    static const QRegularExpression re(R"(^\s*hl\.monitor\s*\(\s*\{[^}]*\boutput\s*=\s*""[^}]*\}\s*\)\s*$)");
+    static const QRegularExpression re(R"re(^\s*hl\.monitor\s*\(\s*\{[^}]*\boutput\s*=\s*""[^}]*\}\s*\)\s*$)re");
     return re.match(code).hasMatch();
+}
+
+QString defaultSocket2Path() {
+    const QString runtime = qEnvironmentVariable("XDG_RUNTIME_DIR");
+    const QString sig = qEnvironmentVariable("HYPRLAND_INSTANCE_SIGNATURE");
+    if (runtime.isEmpty() || sig.isEmpty())
+        return {};
+    return runtime + "/hypr/" + sig + "/.socket2.sock";
 }
 
 } // namespace
@@ -132,6 +142,15 @@ QString MonitorState::modeString() const {
     return QString("%1x%2@%3").arg(width).arg(height).arg(refreshRate, 0, 'f', 2);
 }
 
+QString MonitorState::hardwareId() const {
+    const QString m = make.trimmed();
+    const QString mod = model.trimmed();
+    const QString ser = serial.trimmed();
+    if (!m.isEmpty() || !mod.isEmpty() || !ser.isEmpty())
+        return QString("%1|%2|%3").arg(m, mod, ser);
+    return QString("connector:%1").arg(name);
+}
+
 bool MonitorState::isInternal() const {
     static const QRegularExpression re(R"(^(eDP|LVDS|DSI)-)");
     return re.match(name).hasMatch();
@@ -140,11 +159,15 @@ bool MonitorState::isInternal() const {
 Backend::Backend(const QString &hyprctlPath,
                  const QString &monitorsLuaPath,
                  const QString &profilesPath,
+                 const QString &socket2Path,
+                 const QString &brightnessCmd,
                  QObject *parent)
     : QObject(parent),
       m_hyprctlPath(hyprctlPath.isEmpty() ? QStandardPaths::findExecutable("hyprctl") : hyprctlPath),
       m_monitorsLuaPath(monitorsLuaPath.isEmpty() ? QDir::homePath() + "/.config/hypr/monitors.lua" : monitorsLuaPath),
-      m_profilesPath(profilesPath.isEmpty() ? QDir::homePath() + "/.local/share/screens/profiles.json" : profilesPath) {
+      m_profilesPath(profilesPath.isEmpty() ? QDir::homePath() + "/.local/share/screens/profiles.json" : profilesPath),
+      m_socket2Path(socket2Path.isEmpty() ? defaultSocket2Path() : socket2Path),
+      m_brightnessCmd(brightnessCmd.isEmpty() ? QStandardPaths::findExecutable("omarchy-brightness-display") : brightnessCmd) {
     m_revertTimer.setInterval(1000);
     connect(&m_revertTimer, &QTimer::timeout, this, [this] {
         if (!m_pendingRevert)
@@ -154,12 +177,191 @@ Backend::Backend(const QString &hyprctlPath,
         if (m_revertSecondsLeft <= 0)
             revertApplied();
     });
+
+    m_identifyTimer.setSingleShot(true);
+    m_identifyTimer.setInterval(kIdentifyDurationMs);
+    connect(&m_identifyTimer, &QTimer::timeout, this, &Backend::stopIdentify);
+
+    // Hyprland event socket (.socket2.sock) for instant monitor hotplug detection.
+    m_hotplugDebounce.setSingleShot(true);
+    m_hotplugDebounce.setInterval(250);
+    connect(&m_hotplugDebounce, &QTimer::timeout, this, &Backend::processHotplugRefresh);
+
+    m_hotplugReconnect.setSingleShot(true);
+    m_hotplugReconnect.setInterval(3000);
+    connect(&m_hotplugReconnect, &QTimer::timeout, this, &Backend::connectHotplugSocket);
+
+    connect(&m_hotplugSocket, &QLocalSocket::connected, this, [this] {
+        m_hotplugConnected = true;
+        emit hotplugChanged();
+    });
+    connect(&m_hotplugSocket, &QLocalSocket::disconnected, this, [this] {
+        m_hotplugConnected = false;
+        emit hotplugChanged();
+        if (!m_socket2Path.isEmpty())
+            m_hotplugReconnect.start();
+    });
+    connect(&m_hotplugSocket, &QLocalSocket::errorOccurred, this, [this](QLocalSocket::LocalSocketError) {
+        if (m_hotplugConnected) {
+            m_hotplugConnected = false;
+            emit hotplugChanged();
+        }
+        if (!m_socket2Path.isEmpty() && !m_hotplugReconnect.isActive())
+            m_hotplugReconnect.start();
+    });
+    connect(&m_hotplugSocket, &QLocalSocket::readyRead, this, &Backend::handleHotplugData);
+
+    // Async brightness reader/writer (avoids blocking the UI on slow DDC/CI buses).
+    connect(&m_brightnessReadProc, &QProcess::finished, this, [this](int code, QProcess::ExitStatus status) {
+        m_brightnessBusy = false;
+        if (code == 0 && status == QProcess::NormalExit && !m_brightnessReadTarget.isEmpty()) {
+            const QString raw = QString::fromUtf8(m_brightnessReadProc.readAllStandardOutput()).trimmed();
+            static const QRegularExpression numRe(R"((\d+))");
+            const auto match = numRe.match(raw);
+            if (match.hasMatch()) {
+                const int pct = std::clamp(match.captured(1).toInt(), 0, 100);
+                m_brightnessByMonitor.insert(m_brightnessReadTarget, pct);
+            }
+        }
+        emit brightnessChanged();
+    });
+    connect(&m_brightnessReadProc, &QProcess::errorOccurred, this, [this] {
+        m_brightnessBusy = false;
+        emit brightnessChanged();
+    });
+
+    m_brightnessWriteDebounce.setSingleShot(true);
+    m_brightnessWriteDebounce.setInterval(120);
+    connect(&m_brightnessWriteDebounce, &QTimer::timeout, this, &Backend::flushPendingBrightnessWrite);
+
+    connect(&m_brightnessWriteProc, &QProcess::finished, this, [this](int, QProcess::ExitStatus) {
+        if (!m_pendingBrightnessMonitor.isEmpty() && m_pendingBrightnessValue >= 0)
+            m_brightnessWriteDebounce.start();
+    });
+
+    // Async Night Light (hyprsunset) reader/writer.
+    connect(&m_nightLightReadProc, &QProcess::finished, this, [this](int code, QProcess::ExitStatus status) {
+        if (code == 0 && status == QProcess::NormalExit) {
+            const QString raw = QString::fromUtf8(m_nightLightReadProc.readAllStandardOutput()).trimmed();
+            static const QRegularExpression numRe(R"((\d+))");
+            const auto match = numRe.match(raw);
+            if (match.hasMatch()) {
+                const int temp = std::clamp(match.captured(1).toInt(), 2000, 6500);
+                m_nightLightTemp = temp;
+                m_nightLightAvailable = true;
+                emit nightLightChanged();
+                return;
+            }
+        }
+        m_nightLightAvailable = false;
+        emit nightLightChanged();
+    });
+
+    m_nightLightDebounce.setSingleShot(true);
+    m_nightLightDebounce.setInterval(100);
+    connect(&m_nightLightDebounce, &QTimer::timeout, this, &Backend::flushPendingNightLightWrite);
+
     reloadProfiles();
+    connectHotplugSocket();
+}
+
+Backend::~Backend() {
+    auto stopProc = [](QProcess &p) {
+        if (p.state() != QProcess::NotRunning) {
+            p.kill();
+            p.waitForFinished(500);
+        }
+    };
+    stopProc(m_brightnessReadProc);
+    stopProc(m_brightnessWriteProc);
+    stopProc(m_nightLightReadProc);
+    stopProc(m_nightLightWriteProc);
+    m_hotplugSocket.abort();
+}
+
+void Backend::connectHotplugSocket() {
+    if (m_socket2Path.isEmpty() || !QFileInfo::exists(m_socket2Path))
+        return;
+    if (m_hotplugSocket.state() == QLocalSocket::ConnectedState
+        || m_hotplugSocket.state() == QLocalSocket::ConnectingState)
+        return;
+    m_hotplugSocket.connectToServer(m_socket2Path);
+}
+
+void Backend::handleHotplugData() {
+    m_hotplugBuffer.append(m_hotplugSocket.readAll());
+    int newline = -1;
+    bool monitorEvent = false;
+    while ((newline = m_hotplugBuffer.indexOf('\n')) >= 0) {
+        const QByteArray line = m_hotplugBuffer.left(newline).trimmed();
+        m_hotplugBuffer.remove(0, newline + 1);
+        if (line.startsWith("monitoradded>>") || line.startsWith("monitoraddedv2>>")
+            || line.startsWith("monitorremoved>>") || line.startsWith("monitorremovedv2>>")) {
+            monitorEvent = true;
+        }
+    }
+    if (monitorEvent)
+        m_hotplugDebounce.start();
+}
+
+void Backend::processHotplugRefresh() {
+    if (m_pendingRevert)
+        return;
+    if (dirty()) {
+        if (!m_hotplugPending) {
+            m_hotplugPending = true;
+            emit hotplugChanged();
+        }
+        return;
+    }
+    if (refresh()) {
+        if (!tryAutoApplyMatchingProfile())
+            setStatus(tr("Display list updated after monitor change."));
+    }
+}
+
+bool Backend::tryAutoApplyMatchingProfile() {
+    if (m_draft.isEmpty())
+        return false;
+    const QStringList currentFp = hardwareFingerprint(m_draft);
+    for (const auto &item : m_profiles) {
+        const QVariantMap map = item.toMap();
+        if (!map.value("autoApply").toBool())
+            continue;
+        const QStringList profileFp = map.value("fingerprint").toStringList();
+        if (profileFp.isEmpty() || profileFp != currentFp)
+            continue;
+        const QString name = map.value("name").toString();
+        if (!loadProfile(name))
+            return false;
+        if (dirty()) {
+            QString err;
+            if (applyMonitorStates(m_draft, &err)) {
+                m_applied = m_draft;
+                setStatus(tr("Auto-applied profile \"%1\".").arg(name));
+                emit stateChanged();
+                return true;
+            }
+            setError(tr("Failed to auto-apply profile \"%1\": %2").arg(name, err));
+            return false;
+        }
+        return true;
+    }
+    return false;
 }
 
 bool Backend::isSafeMonitorName(const QString &name) {
     static const QRegularExpression valid(R"(^[A-Za-z0-9._-]+$)");
     return valid.match(name).hasMatch();
+}
+
+QStringList Backend::hardwareFingerprint(const QVector<MonitorState> &monitors) {
+    QStringList ids;
+    ids.reserve(monitors.size());
+    for (const auto &m : monitors)
+        ids.append(m.hardwareId());
+    ids.sort();
+    return ids;
 }
 
 // Hyprland only accepts scales where the mode divides into whole logical
@@ -384,7 +586,6 @@ QString Backend::mergeMonitorsLua(const QString &existingContent, const QVector<
                 result.append(rulesByOutput.value(output));
                 replaced.insert(output);
             }
-            // Drop duplicate rules for the same output to prevent conflicting specs.
             continue;
         }
         if (catchAllIndex < 0 && isCatchAllMonitorLine(line))
@@ -471,8 +672,13 @@ bool Backend::refresh() {
         return false;
     }
 
+    const QString prevSelectedName = (m_selectedIndex >= 0 && m_selectedIndex < m_draft.size())
+                                         ? m_draft.at(m_selectedIndex).name
+                                         : QString();
+
     m_hyprlandConnected = true;
     m_demoMode = false;
+    m_hotplugPending = false;
     m_applied = parsed;
     m_draft = parsed;
     m_undoStack.clear();
@@ -481,16 +687,31 @@ bool Backend::refresh() {
     clearFeedback();
 
     int nextSelected = 0;
-    for (int i = 0; i < m_draft.size(); ++i) {
-        if (m_draft.at(i).focused) {
-            nextSelected = i;
-            break;
+    bool matchedPrev = false;
+    if (!prevSelectedName.isEmpty()) {
+        for (int i = 0; i < m_draft.size(); ++i) {
+            if (m_draft.at(i).name == prevSelectedName) {
+                nextSelected = i;
+                matchedPrev = true;
+                break;
+            }
+        }
+    }
+    if (!matchedPrev) {
+        for (int i = 0; i < m_draft.size(); ++i) {
+            if (m_draft.at(i).focused) {
+                nextSelected = i;
+                break;
+            }
         }
     }
     m_selectedIndex = m_draft.isEmpty() ? -1 : nextSelected;
     emit stateChanged();
     emit selectionChanged();
     emit snapGuidesChanged();
+    emit hotplugChanged();
+    refreshSelectedBrightness();
+    refreshNightLight();
     return true;
 }
 
@@ -553,16 +774,25 @@ void Backend::loadDemoMonitors() {
 
     m_demoMode = true;
     m_hyprlandConnected = false;
+    m_hotplugPending = false;
     m_applied = {primary, vertical, laptop};
     m_draft = m_applied;
     m_undoStack.clear();
     m_redoStack.clear();
     m_selectedIndex = 0;
     m_snapGuides.clear();
+    m_brightnessByMonitor.insert("DP-1", 75);
+    m_brightnessByMonitor.insert("HDMI-A-1", 60);
+    m_brightnessByMonitor.insert("eDP-1", 80);
+    m_nightLightAvailable = true;
+    m_nightLightTemp = 6500;
     clearFeedback();
     emit stateChanged();
     emit selectionChanged();
     emit snapGuidesChanged();
+    emit hotplugChanged();
+    emit brightnessChanged();
+    emit nightLightChanged();
 }
 
 void Backend::selectMonitor(int index) {
@@ -571,6 +801,7 @@ void Backend::selectMonitor(int index) {
             m_selectedIndex = -1;
             emit selectionChanged();
             emit stateChanged();
+            emit brightnessChanged();
         }
         return;
     }
@@ -579,6 +810,8 @@ void Backend::selectMonitor(int index) {
         m_selectedIndex = clamped;
         emit selectionChanged();
         emit stateChanged();
+        emit brightnessChanged();
+        refreshSelectedBrightness();
     }
 }
 
@@ -605,6 +838,110 @@ int Backend::enabledCount() const {
             ++count;
     }
     return count;
+}
+
+int Backend::selectedBrightness() const {
+    if (m_selectedIndex < 0 || m_selectedIndex >= m_draft.size())
+        return -1;
+    const QString name = m_draft.at(m_selectedIndex).name;
+    return m_brightnessByMonitor.value(name, -1);
+}
+
+void Backend::refreshSelectedBrightness() {
+    if (m_demoMode && !m_hyprlandConnected) {
+        emit brightnessChanged();
+        return;
+    }
+    if (m_brightnessCmd.isEmpty() || m_selectedIndex < 0 || m_selectedIndex >= m_draft.size())
+        return;
+    const auto &m = m_draft.at(m_selectedIndex);
+    if (m.disabled || !isSafeMonitorName(m.name))
+        return;
+    if (m_brightnessReadProc.state() != QProcess::NotRunning) {
+        m_brightnessReadProc.kill();
+        m_brightnessReadProc.waitForFinished(200);
+    }
+    m_brightnessReadTarget = m.name;
+    m_brightnessBusy = true;
+    emit brightnessChanged();
+    m_brightnessReadProc.start(m_brightnessCmd, {"--no-osd", "--monitor", m.name});
+}
+
+void Backend::setSelectedBrightness(int percent) {
+    if (m_selectedIndex < 0 || m_selectedIndex >= m_draft.size())
+        return;
+    const auto &m = m_draft.at(m_selectedIndex);
+    if (m.disabled || !isSafeMonitorName(m.name))
+        return;
+    const int clamped = std::clamp(percent, 1, 100);
+    m_brightnessByMonitor.insert(m.name, clamped);
+    emit brightnessChanged();
+
+    if (m_demoMode && !m_hyprlandConnected)
+        return;
+    if (m_brightnessCmd.isEmpty())
+        return;
+    m_pendingBrightnessMonitor = m.name;
+    m_pendingBrightnessValue = clamped;
+    m_brightnessWriteDebounce.start();
+}
+
+void Backend::flushPendingBrightnessWrite() {
+    if (m_pendingBrightnessMonitor.isEmpty() || m_pendingBrightnessValue < 0 || m_brightnessCmd.isEmpty())
+        return;
+    if (m_brightnessWriteProc.state() != QProcess::NotRunning)
+        return;
+    const QString monitor = m_pendingBrightnessMonitor;
+    const int pct = m_pendingBrightnessValue;
+    m_pendingBrightnessMonitor.clear();
+    m_pendingBrightnessValue = -1;
+    m_brightnessWriteProc.start(m_brightnessCmd, {"--no-osd", "--monitor", monitor, QString("%1%").arg(pct)});
+}
+
+void Backend::refreshNightLight() {
+    if (m_demoMode && !m_hyprlandConnected) {
+        m_nightLightAvailable = true;
+        emit nightLightChanged();
+        return;
+    }
+    if (m_hyprctlPath.isEmpty())
+        return;
+    if (m_nightLightReadProc.state() != QProcess::NotRunning)
+        return;
+    m_nightLightReadProc.start(m_hyprctlPath, {"hyprsunset", "temperature"});
+}
+
+void Backend::setNightLightTemp(int kelvin) {
+    const int clamped = std::clamp(kelvin, 2500, kNightLightDayTemp);
+    if (m_nightLightTemp != clamped) {
+        m_nightLightTemp = clamped;
+        emit nightLightChanged();
+    }
+    if (m_demoMode && !m_hyprlandConnected)
+        return;
+    if (m_hyprctlPath.isEmpty())
+        return;
+    m_pendingNightLightTemp = clamped;
+    m_nightLightDebounce.start();
+}
+
+void Backend::flushPendingNightLightWrite() {
+    if (m_pendingNightLightTemp < 0 || m_hyprctlPath.isEmpty())
+        return;
+    if (m_nightLightWriteProc.state() != QProcess::NotRunning) {
+        m_nightLightWriteProc.kill();
+        m_nightLightWriteProc.waitForFinished(200);
+    }
+    const int target = m_pendingNightLightTemp;
+    m_pendingNightLightTemp = -1;
+    m_nightLightWriteProc.start(m_hyprctlPath, {"hyprsunset", "temperature", QString::number(target)});
+}
+
+void Backend::toggleNightLight() {
+    if (nightLightEnabled())
+        setNightLightTemp(kNightLightDayTemp);
+    else
+        setNightLightTemp(kNightLightWarmTemp);
 }
 
 QVariantMap Backend::monitorToVariant(const MonitorState &m, int index) const {
@@ -637,6 +974,7 @@ QVariantMap Backend::monitorToVariant(const MonitorState &m, int index) const {
     map.insert("make", m.make);
     map.insert("model", m.model);
     map.insert("serial", m.serial);
+    map.insert("hardwareId", m.hardwareId());
     map.insert("width", m.width);
     map.insert("height", m.height);
     map.insert("refreshRate", m.refreshRate);
@@ -717,14 +1055,12 @@ QPair<int, int> Backend::snapPosition(int index, int rawX, int rawY, QVariantLis
         const int ow = o.logicalWidth();
         const int oh = o.logicalHeight();
 
-        // Horizontal snapping: touching edges + left/right/center alignment.
         tryX(o.x - w, o.x);
         tryX(o.x + ow, o.x + ow);
         tryX(o.x, o.x);
         tryX(o.x + ow - w, o.x + ow);
         tryX(o.x + (ow - w) / 2, o.x + ow / 2);
 
-        // Vertical snapping: touching edges + top/bottom/center alignment.
         tryY(o.y - h, o.y);
         tryY(o.y + oh, o.y + oh);
         tryY(o.y, o.y);
@@ -1029,7 +1365,6 @@ void Backend::normalizeOrigin() {
         emit stateChanged();
         return;
     }
-    // Avoid double-pushing when called at the end of alignRow/alignColumn.
     if (m_undoStack.isEmpty() || m_undoStack.last() != m_draft)
         pushUndoSnapshot(m_draft);
     for (auto &m : m_draft) {
@@ -1093,7 +1428,6 @@ bool Backend::applyMonitorStates(const QVector<MonitorState> &states, QString *e
             evalStatements << QString(R"(hl.monitor({ output = "%1", disabled = true }))").arg(m.name);
         } else {
             QString rule = luaRuleForMonitor(m);
-            // Explicitly re-enable outputs that may currently be disabled.
             rule.replace(QString(R"(output = "%1", )").arg(m.name),
                          QString(R"(output = "%1", disabled = false, )").arg(m.name));
             evalStatements << rule;
@@ -1139,6 +1473,7 @@ bool Backend::applyLive() {
     m_revertTimer.start();
     setStatus(tr("Layout applied. Confirm within %1s or previous settings will be restored.")
                   .arg(kRevertDurationSeconds));
+    emit snapGuidesChanged();
     emit stateChanged();
     emit revertChanged();
     return true;
@@ -1235,12 +1570,18 @@ void Backend::identifyMonitors() {
         if (!m.disabled)
             names << QString("%1 (%2x%3 @ %4x)").arg(m.name).arg(m.width).arg(m.height).arg(formatScale(m.scale));
     }
-    if (m_hyprlandConnected) {
-        QByteArray out;
-        QString err;
-        runHyprctl({"notify", "1", "3500", "rgb(FFD60A)", names.join("  |  ")}, &out, &err);
-    }
+    m_identifying = true;
+    m_identifyTimer.start();
+    emit identifyChanged();
     setStatus(tr("Active displays: %1").arg(names.join(", ")));
+}
+
+void Backend::stopIdentify() {
+    if (!m_identifying)
+        return;
+    m_identifyTimer.stop();
+    m_identifying = false;
+    emit identifyChanged();
 }
 
 void Backend::clearFeedback() {
@@ -1291,7 +1632,7 @@ bool Backend::writeProfilesFile() const {
     return file.commit();
 }
 
-bool Backend::saveProfile(const QString &name) {
+bool Backend::saveProfile(const QString &name, bool autoApply) {
     const QString trimmed = name.trimmed();
     if (trimmed.isEmpty() || m_draft.isEmpty()) {
         setError(tr("Enter a profile name first."));
@@ -1302,6 +1643,7 @@ bool Backend::saveProfile(const QString &name) {
     for (const auto &m : m_draft) {
         QVariantMap entry;
         entry.insert("name", m.name);
+        entry.insert("hardwareId", m.hardwareId());
         entry.insert("width", m.width);
         entry.insert("height", m.height);
         entry.insert("refreshRate", m.refreshRate);
@@ -1318,6 +1660,8 @@ bool Backend::saveProfile(const QString &name) {
 
     QVariantMap profile;
     profile.insert("name", trimmed);
+    profile.insert("fingerprint", hardwareFingerprint(m_draft));
+    profile.insert("autoApply", autoApply);
     profile.insert("monitors", monitorsList);
 
     bool updated = false;
@@ -1340,6 +1684,23 @@ bool Backend::saveProfile(const QString &name) {
     return true;
 }
 
+bool Backend::setProfileAutoApply(const QString &name, bool autoApply) {
+    for (int i = 0; i < m_profiles.size(); ++i) {
+        QVariantMap map = m_profiles.at(i).toMap();
+        if (map.value("name").toString() == name) {
+            map.insert("autoApply", autoApply);
+            m_profiles[i] = map;
+            if (!writeProfilesFile()) {
+                setError(tr("Could not update profiles file."));
+                return false;
+            }
+            emit profilesChanged();
+            return true;
+        }
+    }
+    return false;
+}
+
 bool Backend::loadProfile(const QString &name) {
     QVariantMap found;
     for (const auto &item : m_profiles) {
@@ -1355,18 +1716,27 @@ bool Backend::loadProfile(const QString &name) {
     }
 
     const QVariantList savedMonitors = found.value("monitors").toList();
+    QHash<QString, QVariantMap> byHardwareId;
     QHash<QString, QVariantMap> byName;
     for (const auto &entry : savedMonitors) {
         const QVariantMap m = entry.toMap();
+        const QString hw = m.value("hardwareId").toString();
+        if (!hw.isEmpty())
+            byHardwareId.insert(hw, m);
         byName.insert(m.value("name").toString(), m);
     }
 
     pushUndoSnapshot(m_draft);
     int matched = 0;
     for (auto &m : m_draft) {
-        if (!byName.contains(m.name))
+        QVariantMap saved;
+        if (byHardwareId.contains(m.hardwareId()))
+            saved = byHardwareId.value(m.hardwareId());
+        else if (byName.contains(m.name))
+            saved = byName.value(m.name);
+        else
             continue;
-        const QVariantMap saved = byName.value(m.name);
+
         m.width = saved.value("width", m.width).toInt();
         m.height = saved.value("height", m.height).toInt();
         m.refreshRate = saved.value("refreshRate", m.refreshRate).toDouble();
