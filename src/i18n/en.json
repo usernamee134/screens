@@ -1,0 +1,4 @@
+{
+  "%n displays": { "one": "%n display", "other": "%n displays" },
+  "Reverting in %n seconds": { "one": "Reverting in %n second", "other": "Reverting in %n seconds" }
+}

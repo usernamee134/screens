@@ -1,0 +1,13 @@
+<RCC>
+    <qresource prefix="/">
+        <file alias="Main.qml">Main.qml</file>
+        <file alias="MonitorCanvas.qml">MonitorCanvas.qml</file>
+        <file alias="InspectorPanel.qml">InspectorPanel.qml</file>
+        <file alias="RevertBanner.qml">RevertBanner.qml</file>
+        <file alias="LuaPreviewDialog.qml">LuaPreviewDialog.qml</file>
+        <file alias="HelpOverlay.qml">HelpOverlay.qml</file>
+        <file alias="i18n/en.json">i18n/en.json</file>
+        <file alias="i18n/ru.json">i18n/ru.json</file>
+        <file alias="i18n/da.json">i18n/da.json</file>
+    </qresource>
+</RCC>

@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=Screens
+Name[ru]=Мониторы
+Name[da]=Skærme
+Comment=Visual display layout and monitor manager for Hyprland
+Comment[ru]=Графическое управление мониторами для Hyprland
+Comment[da]=Visuel skærmopsætning og skærmstyring til Hyprland
+Exec=screens
+Icon=screens
+Terminal=false
+Categories=Settings;HardwareSettings;System;
+StartupWMClass=screens
